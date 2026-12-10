@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+import struct
+
 import extract_utils.tools
 
 extract_utils.tools.DEFAULT_PATCHELF_VERSION = '0_9'
@@ -35,6 +37,100 @@ namespace_imports = [
 
 def lib_fixup_vendor_suffix(lib: str, partition: str, *args, **kwargs):
     return f'{lib}_{partition}' if partition == 'vendor' else None
+
+
+def pp_parse(data):
+    # ParameterParser V1.1 binary: 64-byte descriptors {id, name[48], ?, offset, size}
+    for name in (b'cameraModuleData', b'sensorDriverData'):
+        table = data.find(name) - 4
+        header = data.find(struct.pack('<I', table), 0x20, 0x100) if table > 0 else -1
+        if header > 0:
+            break
+    size, _, base, _ = struct.unpack_from('<4I', data, header + 4)
+    desc = {}
+    for o in range(table, table + size, 64):
+        (i,) = struct.unpack_from('<I', data, o)
+        name = data[o + 4 : o + 52].split(b'\0')[0].decode()
+        off, length = struct.unpack_from('<2I', data, o + 56)
+        desc[i] = (name, base + off, length)
+    return desc
+
+
+def pp_modes(desc):
+    # Sensor mode N: N-th streamConfiguration and the regSetting following it
+    ids = sorted(desc)
+    configs = [i for i in ids if desc[i][0] == 'streamConfiguration']
+    settings = [i for i in ids if desc[i][0] == 'regSetting']
+    return [(c, min(s for s in settings if s > c)) for c in configs]
+
+
+def pp_regs(data, desc, setting):
+    # {register address: offset of its value}
+    _, off, length = desc[setting]
+    result = {}
+    for k in range(length // 40):
+        entry = struct.unpack_from('<10I', data, off + 4 + k * 40)
+        result[entry[1]] = desc[entry[3]][1]
+    return result
+
+
+def pp_resolution(data, desc, config):
+    # Offset of the resolutionData record of the mode with this streamConfiguration
+    _, off, length = next(d for d in desc.values() if d[0] == 'resolutionData')
+    return data.index(struct.pack('<I', config), off, off + length) - 8
+
+
+def pp_capabilities(desc):
+    return [desc[i][1] for i in sorted(desc) if desc[i][0] == 'capability']
+
+def blob_fixup_imx363_1080p60(ctx, file, file_path, *args, **kwargs):
+    with open(file_path, 'rb') as f:
+        data = bytearray(f.read())
+    desc = pp_parse(data)
+    modes = pp_modes(desc)
+
+    # Mode 1 (3840x2160@30) becomes a non-binned 4032x2272@60 mode (Xiaomi
+    # imx363 mode 7), so video up to 4K is scaled down from the full sensor
+    # width instead of the soft 2x2 binned 1080p modes. Drop its PDAF stream,
+    # PD processing can't keep up with 60 fps.
+    config, setting = modes[1]
+    regs = pp_regs(data, desc, setting)
+    for addr, value in {
+        0x0112: 0x0A, 0x0113: 0x0A, 0x0114: 0x03, 0x0220: 0x00, 0x0221: 0x11, 0x0340: 0x09,
+        0x0341: 0x4C, 0x0342: 0x16, 0x0343: 0xF8, 0x0381: 0x01, 0x0383: 0x01, 0x0385: 0x01,
+        0x0387: 0x01, 0x0900: 0x00, 0x0901: 0x11, 0x30F4: 0x01, 0x30F5: 0xF4, 0x30F6: 0x00,
+        0x30F7: 0x14, 0x31A0: 0x00, 0x31A5: 0x00, 0x31A6: 0x00, 0x560F: 0x64, 0x5856: 0x08,
+        0x58D0: 0x10, 0x734A: 0x01, 0x734F: 0x2B, 0x7441: 0x55, 0x7914: 0x03, 0x7928: 0x04,
+        0x7929: 0x04, 0x793F: 0x03, 0xBC7B: 0x18, 0x0344: 0x00, 0x0345: 0x00, 0x0346: 0x01,
+        0x0347: 0x78, 0x0348: 0x0F, 0x0349: 0xBF, 0x034A: 0x0A, 0x034B: 0x57, 0x034C: 0x0F,
+        0x034D: 0xC0, 0x034E: 0x08, 0x034F: 0xE0, 0x0408: 0x00, 0x0409: 0x00, 0x040A: 0x00,
+        0x040B: 0x00, 0x040C: 0x0F, 0x040D: 0xC0, 0x040E: 0x08, 0x040F: 0xE0, 0x0301: 0x03,
+        0x0303: 0x02, 0x0305: 0x04, 0x0306: 0x00, 0x0307: 0xD2, 0x0309: 0x0A, 0x030B: 0x01,
+        0x030D: 0x04, 0x030E: 0x01, 0x030F: 0x4D, 0x0310: 0x01, 0x0202: 0x09, 0x0203: 0x3C,
+        0x0224: 0x01, 0x0225: 0xF4, 0x0204: 0x00, 0x0205: 0x00, 0x0216: 0x00, 0x0217: 0x00,
+        0x020E: 0x01, 0x020F: 0x00, 0x0226: 0x01, 0x0227: 0x00,
+    }.items():
+        struct.pack_into('<I', data, regs[addr], value)
+    _, off, length = desc[config]
+    assert length == 64
+    struct.pack_into('<2I', data, off + 16, 4032, 2272)  # image
+    struct.pack_into('<2I', data, off + 48, 4032, 568)  # PDAF
+    rec = pp_resolution(data, desc, config)
+    assert struct.unpack_from('<I', data, rec + 4) == (2,)
+    struct.pack_into('<I', data, rec + 4, 1)  # stream count: no PDAF
+    # lineLengthPixelClock, frameLengthLines, min H/V blanking, outputPixelClock (1998 Mbps CSI)
+    struct.pack_into('<5I', data, rec + 12, 5880, 2380, 554, 102, 799200000)
+    struct.pack_into('<2I', data, rec + 32, 1, 1)  # no binning
+    struct.pack_into('<d', data, rec + 40, 60.0)  # frameRate
+
+    # Keep the binned 2016x1512 and 1920x1080 modes out of normal sensor mode
+    # selection, so video is always taken from mode 1
+    caps = pp_capabilities(desc)
+    for mode in (2, 3):
+        struct.pack_into('<I', data, caps[mode], 1)  # HFR
+
+    with open(file_path, 'wb') as f:
+        f.write(data)
 
 
 lib_fixups: lib_fixups_user_type = {
@@ -123,6 +219,34 @@ blob_fixups: blob_fixups_user_type = {
                               b'vendor/etc/vstab_db_1_720p_video_30fps.config'),
     'vendor/lib64/sensors.ssc.so': blob_fixup()
         .sig_replace('24 76 FF 97', '70 00 00 14'),
+    'vendor/etc/camera/camxoverridesettings.txt': blob_fixup()
+        # 60 fps from the full sensor width needs both IFEs
+        .regex_replace(r'enableDualIFE=FALSE', 'enableDualIFE=TRUE')
+        .regex_replace(r'systemLogEnable=FALSE\n?$', 'systemLogEnable=FALSE\nmaxNonHfrFps=60\n'),
+    (
+        'vendor/lib/camera/com.qti.sensormodule.ofilm_imx363.bin',
+        'vendor/lib/camera/com.qti.sensormodule.sunny_imx363.bin',
+    ): blob_fixup()
+        .call(blob_fixup_imx363_1080p60, need_tmp_dir=False),
+    'vendor/lib/hw/com.qti.chi.override.so': blob_fixup()
+        # FindBestSensorMode: accept modes at least as fast as requested
+        .sig_replace('40 3A B0 EE C3 3A B4',
+                     '40 3A B1 EE 43 3A B4')
+        # height: accept a mode 9/8 of the optimal height,
+        # CameraX pairs 720p and 1080p video with a 1600x1200 preview
+        .sig_replace('B9 F5 88 6F 1F D0 B9 F5 08 6F',
+                     'D5 F8 00 B0 0B EB DB 0B 21 E0')
+        # aspect ratio: take 16:9 modes for 4:3 previews too
+        .sig_replace('00 6A 00 22 B8',
+                     '00 6A 01 22 B8')
+        # width: accept a mode 9/8 of the optimal width
+        .sig_replace('00 B0 00 22 4F F0 00 08 00 20',
+                     '00 B0 0A EB DA 0A 00 22 00 20')
+        .sig_replace('DA 45 28 BF 4F F0 01 08 D9 45 08 BF 01 20 00 EA 08 00',
+                     'D9 45 08 BF 01 20 DA 45 38 BF 00 20 00 BF 00 BF 00 BF')
+        # best resolution: 3/4 of the optimal area is enough
+        .sig_replace('2E 4F F0 00 00 08 BF 46 46 B0 45 98 BF 01 20 22 68 02 FB 09 F2 90 45 4F F0 00 02 28 BF 01',
+                     '20 00 2E 08 BF 46 46 B0 45 98 BF 01 20 22 68 02 FB 09 F2 A2 EB 92 02 90 45 2C BF 01 22 00'),
 }  # fmt: skip
 
 module = ExtractUtilsModule(
